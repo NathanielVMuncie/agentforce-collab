@@ -2,36 +2,70 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Iterable
 from datetime import datetime
 from typing import Literal
+from urllib.parse import quote, quote_plus
 
 from pydantic import BaseModel, ConfigDict, Field
 
-_BEARER_RE = re.compile(r"Bearer\s+[A-Za-z0-9\-._~+/]+=*", re.IGNORECASE)
-_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b")
+_BEARER_RE = re.compile(
+    r"Bearer\s+(?!\[REDACTED(?:_JWT)?\])[^\s\"'&,}\]]+",
+    re.IGNORECASE,
+)
+_AUTH_SCHEME_RE = re.compile(
+    r"\b(Basic|OAuth)\s+(?!\[REDACTED(?:_JWT)?\])[^\s\"'&,}\]]+",
+    re.IGNORECASE,
+)
+_JWT_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}(?![A-Za-z0-9_-])"
+)
+_GOOGLE_API_KEY_RE = re.compile(r"AIza[0-9A-Za-z\-_]{35}")
+_QUERY_KEY_PARAM_RE = re.compile(r"([?&]key=)([^&#\s\"'<>}\]]+)", re.IGNORECASE)
 _KV_SECRET_KEY_PATTERN = (
-    r"(?:[a-z0-9_]+_)?(?:client_secret|access_token|api_key|client_id|refresh_token)"
+    r"(?:x-goog-api-key|x-api-key|"
+    r"(?:[a-z0-9_]+_)?(?:client_secret|access_token|api_key|client_id|refresh_token|"
+    r"id_token|password|authorization))"
 )
 _QUOTED_KV_SECRET_RE = re.compile(
-    rf"""(["']?)\b({_KV_SECRET_KEY_PATTERN})\1(\s*[=:]\s*)(["'])(?:\\.|(?!\4).)*\4""",
+    rf"""(["']?)(?<![A-Za-z0-9_-])({_KV_SECRET_KEY_PATTERN})\1(\s*[=:]\s*)(["'])(?:\\.|(?!\4).)*\4""",
     re.IGNORECASE,
 )
 _KV_SECRET_RE = re.compile(
-    rf"""(["']?)\b({_KV_SECRET_KEY_PATTERN})\1(\s*[=:]\s*)([^\s&,"'}}\]]+)""",
+    rf"""(["']?)(?<![A-Za-z0-9_-])({_KV_SECRET_KEY_PATTERN})\1(\s*[=:]\s*)"""
+    r"""(?!(?:Bearer|Basic|OAuth)\s+\[REDACTED(?:_JWT)?\])([^\s&,"'}\]]+)""",
     re.IGNORECASE,
 )
 
 
-def redact_sensitive_text(text: str, secrets: Iterable[str] = ()) -> str:
-    """Scrub bearer tokens, JWT strings, and known secret literals from arbitrary text."""
-    redacted = text
+def _expand_secret_variants(secrets: Iterable[str]) -> list[str]:
+    """Return raw, JSON-escaped, and URL-encoded forms of configured non-empty secrets."""
+    variants: set[str] = set()
     for secret in secrets:
-        if secret and len(secret) >= 6:
-            redacted = redacted.replace(secret, "[REDACTED]")
+        if not secret or len(secret) < 6:
+            continue
+        variants.add(secret)
+        json_escaped = json.dumps(secret)[1:-1]
+        variants.add(json_escaped)
+        if "/" in json_escaped:
+            variants.add(json_escaped.replace("/", r"\/"))
+        variants.add(quote(secret, safe=""))
+        variants.add(quote_plus(secret))
+    return sorted((v for v in variants if len(v) >= 6), key=len, reverse=True)
+
+
+def redact_sensitive_text(text: str, secrets: Iterable[str] = ()) -> str:
+    """Scrub bearer tokens, JWTs, API keys, and configured secret literals from arbitrary text."""
+    redacted = text
+    for variant in _expand_secret_variants(secrets):
+        redacted = redacted.replace(variant, "[REDACTED]")
     redacted = _BEARER_RE.sub("Bearer [REDACTED]", redacted)
+    redacted = _AUTH_SCHEME_RE.sub(r"\1 [REDACTED]", redacted)
     redacted = _JWT_RE.sub("[REDACTED_JWT]", redacted)
+    redacted = _GOOGLE_API_KEY_RE.sub("[REDACTED]", redacted)
+    redacted = _QUERY_KEY_PARAM_RE.sub(r"\1[REDACTED]", redacted)
     redacted = _QUOTED_KV_SECRET_RE.sub(r"\1\2\1\3\4[REDACTED]\4", redacted)
     redacted = _KV_SECRET_RE.sub(r"\1\2\1\3[REDACTED]", redacted)
     return redacted

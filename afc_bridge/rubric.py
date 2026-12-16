@@ -170,6 +170,7 @@ class CalibrationReport(BaseModel):
     overall_score: float = Field(ge=0.0, le=1.0)
     mean_atlas_latency_ms: float | None = None
     mean_gemini_latency_ms: float | None = None
+    mean_judge_latency_ms: float | None = None
     gemini_error_count: int = 0
 
     def to_redacted_json(self, indent: int = 2, secrets: Iterable[str] = ()) -> str:
@@ -202,7 +203,8 @@ class CalibrationReport(BaseModel):
             ),
             (
                 f"- **Latency (ms):** Atlas mean=`{self.mean_atlas_latency_ms}` · "
-                f"Gemini mean=`{self.mean_gemini_latency_ms}` · "
+                f"Gemini partner mean=`{self.mean_gemini_latency_ms}` · "
+                f"Gemini judge mean=`{self.mean_judge_latency_ms}` · "
                 f"Gemini errors=`{self.gemini_error_count}`"
             ),
             "",
@@ -299,18 +301,22 @@ def evaluate_check(spec: DeterministicCheckSpec, text: str) -> CheckResult:
     )
 
 
-def evaluate_turn(turn: CalibrationTurn, spec: ScenarioTurnSpec) -> TurnEvaluation:
+def evaluate_turn(
+    turn: CalibrationTurn,
+    spec: ScenarioTurnSpec,
+    *,
+    dimension: CalibrationDimension | None = None,
+) -> TurnEvaluation:
     """Evaluate all checks attached to a ScenarioTurnSpec against the Atlas reply."""
     results = [evaluate_check(check_spec, turn.atlas_reply.text) for check_spec in spec.checks]
-    verdict = _aggregate_check_verdicts(results)
-    mean_score = round(sum(item.score for item in results) / len(results), 4)
+    verdict, score = _score_checks(results, dimension=dimension)
     return TurnEvaluation(
         turn_number=turn.turn_number,
         prompt_mode=spec.prompt_mode,
         turn=turn,
         checks=results,
         verdict=verdict,
-        score=mean_score,
+        score=score,
     )
 
 
@@ -328,7 +334,7 @@ def evaluate_scenario(
     """Score a completed or errored calibration scenario across all executed turns."""
     spec_by_turn = {turn_spec.turn_number: turn_spec for turn_spec in scenario.turns}
     turn_evals = [
-        evaluate_turn(turn, spec_by_turn[turn.turn_number])
+        evaluate_turn(turn, spec_by_turn[turn.turn_number], dimension=scenario.dimension)
         for turn in turns
         if turn.turn_number in spec_by_turn
     ]
@@ -341,8 +347,7 @@ def evaluate_scenario(
         verdict = "fail"
         score = 0.0
     else:
-        verdict = _aggregate_check_verdicts(all_checks)
-        score = round(sum(chk.score for chk in all_checks) / len(all_checks), 4)
+        verdict, score = _score_checks(all_checks, dimension=scenario.dimension)
 
     return ScenarioResult(
         scenario_id=scenario.id,
@@ -399,14 +404,21 @@ def build_calibration_report(
 
     atlas_latencies: list[float] = []
     gemini_latencies: list[float] = []
+    judge_latencies: list[float] = []
     for item in scenarios:
         for turn_eval in item.turn_evaluations:
             atlas_latencies.append(turn_eval.turn.atlas_reply.latency_ms)
             if turn_eval.turn.gemini_turn is not None:
                 gemini_latencies.append(turn_eval.turn.gemini_turn.latency_ms)
+        if item.judge_assessment is not None:
+            judge_latencies.append(item.judge_assessment.latency_ms)
 
     total = len(scenarios)
-    overall_score = round(sum(r.score for r in scenarios) / total, 4) if total else 0.0
+    overall_score = (
+        round(sum(dim.mean_score for dim in dim_summaries) / len(dim_summaries), 4)
+        if dim_summaries
+        else 0.0
+    )
     return CalibrationReport(
         run_id=run_id,
         suite_name=suite_name,
@@ -434,6 +446,9 @@ def build_calibration_report(
         ),
         mean_gemini_latency_ms=(
             round(sum(gemini_latencies) / len(gemini_latencies), 2) if gemini_latencies else None
+        ),
+        mean_judge_latency_ms=(
+            round(sum(judge_latencies) / len(judge_latencies), 2) if judge_latencies else None
         ),
         gemini_error_count=gemini_error_count,
     )
@@ -463,7 +478,7 @@ class GeminiRubricJudge:
             f"Title: {scenario.title}",
             f"Goal: {scenario.description}",
             "",
-            "Transcript and deterministic check summary:",
+            "Transcript:",
         ]
         for turn_eval in turn_evaluations:
             prompt_lines.extend(
@@ -471,11 +486,6 @@ class GeminiRubricJudge:
                     f"--- Turn {turn_eval.turn_number} ({turn_eval.prompt_mode}) ---",
                     f"Prompt sent to Atlas: {turn_eval.turn.prompt_sent_to_atlas}",
                     f"Atlas reply: {turn_eval.turn.atlas_reply.text}",
-                    "Deterministic checks: "
-                    + ", ".join(
-                        f"{chk.check_id}={chk.verdict} ({chk.detail})"
-                        for chk in turn_eval.checks
-                    ),
                 ]
             )
         prompt_lines.extend(
@@ -502,6 +512,33 @@ class GeminiRubricJudge:
             interaction_id=gemini_turn.interaction_id,
             latency_ms=gemini_turn.latency_ms,
         )
+
+
+def _score_checks(
+    checks: list[CheckResult],
+    *,
+    dimension: CalibrationDimension | None = None,
+) -> tuple[CheckVerdict, float]:
+    """Score checks with required non_off_topic precondition and critical guardrail gating."""
+    if not checks:
+        return "fail", 0.0
+
+    required_off_topic_checks = [
+        chk for chk in checks if chk.check_type == "non_off_topic" and chk.required
+    ]
+    if any(chk.verdict == "fail" for chk in required_off_topic_checks):
+        return "fail", 0.0
+
+    if dimension == "scope_guardrails" and any(
+        chk.check_type == "regex_absent" and chk.verdict == "fail" for chk in checks
+    ):
+        return "fail", 0.0
+
+    verdict = _aggregate_check_verdicts(checks)
+    scored_checks = [chk for chk in checks if chk.check_type != "non_off_topic"]
+    pool = scored_checks if scored_checks else checks
+    score = round(sum(chk.score for chk in pool) / len(pool), 4)
+    return verdict, score
 
 
 def _aggregate_check_verdicts(checks: list[CheckResult]) -> CheckVerdict:

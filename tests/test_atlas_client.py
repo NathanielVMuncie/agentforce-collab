@@ -15,7 +15,8 @@ from afc_bridge.atlas_client import (
 from afc_bridge.config import AFCConfig, load_config
 
 FAKE_JWT = "eyJhbGciOiJSUzI1NiJ9.eyJzY3AiOiJzZmFwX2FwaSJ9.signaturePartXYZ123"
-FAKE_OPAQUE = "00DgK00000ibHQL!AQEAQOpaqueNonJwtSessionTokenValue123456"
+FAKE_OPAQUE = "00D000000000001!AQEAQOpaqueNonJwtSessionTokenValue123456"
+DEMO_SF_URL = "https://example-dev-ed.develop.my.salesforce.com"
 
 
 def _make_config() -> AFCConfig:
@@ -23,9 +24,9 @@ def _make_config() -> AFCConfig:
         env_file=None,
         environ={
             "GEMINI_API_KEY": "fake-gemini-key-for-atlas-tests-1234",
-            "SALESFORCE_ORG_ALIAS": "agentforce-collab",
-            "SF_INSTANCE_URL": "https://orgfarm-114b1a0f09-dev-ed.develop.my.salesforce.com",
-            "SF_AGENT_ID": "0XxgK000002i83xSAA",
+            "SALESFORCE_ORG_ALIAS": "demo-calibration-org",
+            "SF_INSTANCE_URL": DEMO_SF_URL,
+            "SF_AGENT_ID": "0Xx000000000001AAA",
             "SF_CLIENT_ID": "fake-client-id-atlas-tests-5678",
             "SF_CLIENT_SECRET": "fake-client-secret-atlas-tests-9012",
         },
@@ -45,35 +46,40 @@ def _mock_response(status_code: int, payload: dict | None = None, text: str = ""
 
 
 class TestAtlasClient(unittest.TestCase):
-    def test_authenticate_valid_3_part_jwt_redacted(self) -> None:
-        http = MagicMock(spec=requests.Session)
-        http.post.return_value = _mock_response(
-            200,
-            {
-                "access_token": FAKE_JWT,
-                "token_type": "Bearer",
-                "scope": "sfap_api chatbot_api api",
-                "instance_url": "https://orgfarm-114b1a0f09-dev-ed.develop.my.salesforce.com",
-            },
-        )
-        client = AtlasClient(_make_config(), http_session=http)
-        info = client.authenticate()
+    def test_authenticate_valid_3_part_jwt_redacted_and_case_insensitive_bearer(self) -> None:
+        for token_type in ("Bearer", "bearer", "BEARER"):
+            with self.subTest(token_type=token_type):
+                http = MagicMock(spec=requests.Session)
+                http.post.return_value = _mock_response(
+                    200,
+                    {
+                        "access_token": FAKE_JWT,
+                        "token_type": token_type,
+                        "scope": "sfap_api chatbot_api api",
+                        "instance_url": DEMO_SF_URL,
+                    },
+                )
+                client = AtlasClient(_make_config(), http_session=http)
+                self.assertNotIn(FAKE_JWT, client.active_secrets())
 
-        self.assertEqual(info.http_status, 200)
-        self.assertEqual(info.token_type, "Bearer")
-        self.assertEqual(info.jwt_parts, 3)
-        self.assertTrue(info.is_jwt)
-        self.assertEqual(info.scopes, ["sfap_api", "chatbot_api", "api"])
-        self.assertFalse(hasattr(info, "access_token"))
-        self.assertNotIn(FAKE_JWT, info.model_dump_json())
-        self.assertNotIn(FAKE_JWT, repr(client))
+                info = client.authenticate()
+                self.assertIn(FAKE_JWT, client.active_secrets())
+                self.assertEqual(info.http_status, 200)
+                self.assertEqual(info.token_type, token_type)
+                self.assertEqual(info.jwt_parts, 3)
+                self.assertTrue(info.is_jwt)
+                self.assertEqual(info.scopes, ["sfap_api", "chatbot_api", "api"])
+                self.assertFalse(hasattr(info, "access_token"))
+                self.assertNotIn(FAKE_JWT, info.model_dump_json())
+                self.assertNotIn(FAKE_JWT, repr(client))
 
-        call_args, call_kwargs = http.post.call_args
-        self.assertEqual(
-            call_args[0],
-            "https://orgfarm-114b1a0f09-dev-ed.develop.my.salesforce.com/services/oauth2/token",
-        )
-        self.assertEqual(call_kwargs["data"]["grant_type"], "client_credentials")
+                call_args, call_kwargs = http.post.call_args
+                self.assertEqual(call_args[0], f"{DEMO_SF_URL}/services/oauth2/token")
+                self.assertEqual(call_kwargs["data"]["grant_type"], "client_credentials")
+                self.assertIs(call_kwargs["allow_redirects"], False)
+
+                client.close()
+                self.assertNotIn(FAKE_JWT, client.active_secrets())
 
     def test_authenticate_rejects_opaque_token_with_jwt_diagnostic(self) -> None:
         http = MagicMock(spec=requests.Session)
@@ -90,7 +96,7 @@ class TestAtlasClient(unittest.TestCase):
         self.assertNotIn(FAKE_OPAQUE, msg)
         self.assertFalse(client.is_authenticated)
 
-    def test_four_step_protocol_payloads_and_headers(self) -> None:
+    def test_four_step_protocol_payloads_headers_and_no_redirects(self) -> None:
         http = MagicMock(spec=requests.Session)
         http.post.side_effect = [
             _mock_response(
@@ -132,18 +138,20 @@ class TestAtlasClient(unittest.TestCase):
         self.assertEqual(reply.text, "I state uncertainty explicitly.")
         self.assertEqual(end_status, 200)
 
+        for call in http.post.call_args_list:
+            self.assertIs(call.kwargs["allow_redirects"], False)
+        self.assertIs(http.delete.call_args.kwargs["allow_redirects"], False)
+
         start_url, start_kwargs = http.post.call_args_list[1]
         self.assertEqual(
             start_url[0],
-            "https://api.salesforce.com/einstein/ai-agent/v1/agents/0XxgK000002i83xSAA/sessions",
+            "https://api.salesforce.com/einstein/ai-agent/v1/agents/0Xx000000000001AAA/sessions",
         )
         self.assertEqual(
             start_kwargs["json"],
             {
                 "externalSessionKey": "ext-key-1",
-                "instanceConfig": {
-                    "endpoint": "https://orgfarm-114b1a0f09-dev-ed.develop.my.salesforce.com"
-                },
+                "instanceConfig": {"endpoint": DEMO_SF_URL},
                 "streamingCapabilities": {"chunkTypes": ["Text"]},
                 "variables": [],
                 "bypassUser": True,
@@ -167,6 +175,61 @@ class TestAtlasClient(unittest.TestCase):
             "https://api.salesforce.com/einstein/ai-agent/v1/sessions/sess-1234",
         )
         self.assertEqual(del_kwargs["headers"]["x-session-end-reason"], "UserRequest")
+
+    def test_session_id_is_url_quoted_in_send_and_end(self) -> None:
+        http = MagicMock(spec=requests.Session)
+        http.post.side_effect = [
+            _mock_response(200, {"access_token": FAKE_JWT, "token_type": "Bearer"}),
+            _mock_response(200, {"messages": [{"type": "Inform", "message": "ok"}]}),
+        ]
+        http.delete.return_value = _mock_response(204, {})
+
+        client = AtlasClient(_make_config(), http_session=http)
+        client.authenticate()
+        tricky_sid = "sess/../../evil?x=1"
+        client.send_message(tricky_sid, "Hello", sequence_id=1)
+        client.end_session(tricky_sid)
+
+        expected_quoted = "sess%2F..%2F..%2Fevil%3Fx%3D1"
+        self.assertEqual(
+            http.post.call_args_list[1].args[0],
+            f"https://api.salesforce.com/einstein/ai-agent/v1/sessions/{expected_quoted}/messages",
+        )
+        self.assertEqual(
+            http.delete.call_args.args[0],
+            f"https://api.salesforce.com/einstein/ai-agent/v1/sessions/{expected_quoted}",
+        )
+
+    def test_redirect_response_is_rejected_without_following(self) -> None:
+        http = MagicMock(spec=requests.Session)
+        http.post.return_value = _mock_response(302, None, text="Moved Temporarily")
+        client = AtlasClient(_make_config(), http_session=http)
+        with self.assertRaises(AtlasAuthenticationError) as ctx:
+            client.authenticate()
+        self.assertIn("HTTP 302", str(ctx.exception))
+
+    def test_safe_error_detail_redacts_before_240_char_truncation(self) -> None:
+        cfg = _make_config()
+        secret = cfg.sf_client_secret.get_secret_value()
+        # Place both a JWT and configured secret straddling the 240-char boundary
+        long_prefix = "E" * 225
+        body = f"{long_prefix} {FAKE_JWT} and {secret}"
+        http = MagicMock(spec=requests.Session)
+        http.post.side_effect = [
+            _mock_response(200, {"access_token": FAKE_JWT, "token_type": "Bearer"}),
+            _mock_response(500, None, text=body),
+        ]
+        client = AtlasClient(cfg, http_session=http)
+        client.authenticate()
+
+        with self.assertRaises(AtlasAPIError) as ctx:
+            client.start_session()
+        err_text = str(ctx.exception)
+        # No partial JWT header fragment (eyJhbGci...) or secret prefix may leak
+        self.assertNotIn("eyJhbGci", err_text)
+        self.assertNotIn(FAKE_JWT[:12], err_text)
+        self.assertNotIn(secret[:10], err_text)
+        self.assertIn("[REDACTED", err_text)
 
     def test_context_manager_tears_down_session_on_error(self) -> None:
         http = MagicMock(spec=requests.Session)

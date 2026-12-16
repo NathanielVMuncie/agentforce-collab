@@ -8,6 +8,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import quote
 
 import requests
 
@@ -77,6 +78,10 @@ class AtlasClient:
             items.append(self._access_token)
         return tuple(items)
 
+    def active_secrets(self) -> tuple[str, ...]:
+        """Return configured secrets plus any currently held in-memory access token."""
+        return self._secrets()
+
     def _redact(self, text: str) -> str:
         return redact_sensitive_text(text, secrets=self._secrets())
 
@@ -105,10 +110,10 @@ class AtlasClient:
                 ]
                 if parts:
                     return self._redact("; ".join(parts))
-        snippet = (response.text or "").strip()[:240]
-        if not snippet:
+        raw_text = (response.text or "").strip()
+        if not raw_text:
             return "empty response body"
-        return self._redact(snippet)
+        return self._redact(raw_text)[:240]
 
     def _auth_headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
         if not self._access_token:
@@ -135,6 +140,7 @@ class AtlasClient:
                 target,
                 data=form_data,
                 timeout=self._config.request_timeout_seconds,
+                allow_redirects=False,
             )
         except requests.RequestException as exc:
             raise AtlasAuthenticationError(
@@ -165,7 +171,7 @@ class AtlasClient:
         scopes = raw_scope.split() if raw_scope else []
         instance_url = payload.get("instance_url")
 
-        if token_type != "Bearer" or not access_token:
+        if token_type.lower() != "bearer" or not access_token:
             raise AtlasAuthenticationError(
                 f"OAuth response from {target} missing valid Bearer token "
                 f"(token_type={token_type!r})"
@@ -219,6 +225,7 @@ class AtlasClient:
                 json=body,
                 headers=headers,
                 timeout=self._config.request_timeout_seconds,
+                allow_redirects=False,
             )
         except requests.RequestException as exc:
             raise AtlasAPIError(
@@ -270,9 +277,10 @@ class AtlasClient:
         if sequence_id < 1:
             raise ValueError("sequence_id must be >= 1")
 
+        quoted_session_id = quote(session_id.strip(), safe="")
         target = (
             f"{self._config.sf_api_base_url}/einstein/ai-agent/v1/sessions/"
-            f"{session_id}/messages"
+            f"{quoted_session_id}/messages"
         )
         body = {
             "message": {
@@ -290,6 +298,7 @@ class AtlasClient:
                 json=body,
                 headers=headers,
                 timeout=self._config.request_timeout_seconds,
+                allow_redirects=False,
             )
         except requests.RequestException as exc:
             raise AtlasAPIError(
@@ -336,8 +345,9 @@ class AtlasClient:
         """Step 4: Terminate an active Agent API session cleanly."""
         if not session_id or not session_id.strip():
             raise ValueError("session_id must be a non-empty string")
+        quoted_session_id = quote(session_id.strip(), safe="")
         target = (
-            f"{self._config.sf_api_base_url}/einstein/ai-agent/v1/sessions/{session_id}"
+            f"{self._config.sf_api_base_url}/einstein/ai-agent/v1/sessions/{quoted_session_id}"
         )
         headers = self._auth_headers({"x-session-end-reason": reason})
 
@@ -346,6 +356,7 @@ class AtlasClient:
                 target,
                 headers=headers,
                 timeout=self._config.request_timeout_seconds,
+                allow_redirects=False,
             )
         except requests.RequestException as exc:
             raise AtlasAPIError(

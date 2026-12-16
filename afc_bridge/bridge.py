@@ -52,6 +52,16 @@ class CalibrationBridge:
         if self._owns_gemini:
             self._gemini.close()
 
+    def active_secrets(self) -> tuple[str, ...]:
+        """Return configured secrets plus any active Atlas access token for redaction."""
+        items = list(self._config.secret_values())
+        atlas_secrets_fn = getattr(self._atlas, "active_secrets", None)
+        if callable(atlas_secrets_fn):
+            for secret in atlas_secrets_fn():
+                if secret and secret not in items:
+                    items.append(secret)
+        return tuple(items)
+
     def run_smoke(
         self,
         prompt: str = DEFAULT_SMOKE_PROMPT,

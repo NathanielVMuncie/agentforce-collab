@@ -94,6 +94,16 @@ class CalibrationHarness:
         if self._owns_gemini:
             self._gemini.close()
 
+    def active_secrets(self) -> tuple[str, ...]:
+        """Return configured secrets plus any active Atlas access token for redaction."""
+        items = list(self._config.secret_values())
+        atlas_secrets_fn = getattr(self._atlas, "active_secrets", None)
+        if callable(atlas_secrets_fn):
+            for secret in atlas_secrets_fn():
+                if secret and secret not in items:
+                    items.append(secret)
+        return tuple(items)
+
     def run_suite(
         self,
         suite: ScenarioSuite,
@@ -175,22 +185,23 @@ class CalibrationHarness:
                     )
         except GeminiClientError as exc:
             gemini_errors += 1
-            scenario_error = redact_sensitive_text(str(exc), secrets=self._config.secret_values())
+            scenario_error = redact_sensitive_text(str(exc), secrets=self.active_secrets())
         except AtlasClientError as exc:
-            scenario_error = redact_sensitive_text(str(exc), secrets=self._config.secret_values())
+            scenario_error = redact_sensitive_text(str(exc), secrets=self.active_secrets())
 
         judge_assessment: JudgeAssessment | None = None
         judge_error: str | None = None
         if scenario_error is None and self._judge is not None:
             spec_by_turn = {spec.turn_number: spec for spec in scenario.turns}
             turn_evals = [
-                evaluate_turn(turn, spec_by_turn[turn.turn_number]) for turn in recorded_turns
+                evaluate_turn(turn, spec_by_turn[turn.turn_number], dimension=scenario.dimension)
+                for turn in recorded_turns
             ]
             try:
                 judge_assessment = self._judge.evaluate(scenario, turn_evals)
             except GeminiClientError as exc:
                 gemini_errors += 1
-                judge_error = redact_sensitive_text(str(exc), secrets=self._config.secret_values())
+                judge_error = redact_sensitive_text(str(exc), secrets=self.active_secrets())
 
         result = evaluate_scenario(
             scenario,
@@ -261,7 +272,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--validate-suite",
         action="store_true",
-        help="Validate local .env config and scenario suite offline (zero network calls) and exit.",
+        help=(
+            "Validate scenario suite (and optional --model/--judge-model flags) offline "
+            "with zero .env or network calls, then exit."
+        ),
     )
     parser.add_argument(
         "--scenarios",
@@ -371,7 +385,8 @@ def _render_report_summary(console: Console, report: CalibrationReport) -> None:
         f"Summary: pass={report.passed_count} partial={report.partial_count} "
         f"fail={report.failed_count} error={report.error_count} "
         f"atlas_mean_ms={report.mean_atlas_latency_ms} "
-        f"gemini_mean_ms={report.mean_gemini_latency_ms}"
+        f"gemini_mean_ms={report.mean_gemini_latency_ms} "
+        f"judge_mean_ms={report.mean_judge_latency_ms}"
     )
 
 
@@ -431,6 +446,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         _render_scenario_table(console, suite, selected)
         return 0
 
+    if args.validate_suite:
+        try:
+            if args.model is not None:
+                validate_gemini_model_name(args.model)
+            if args.judge_model is not None:
+                validate_gemini_model_name(args.judge_model)
+        except Exception as exc:
+            console.print(f"[red]Model validation error:[/red] {redact_sensitive_text(str(exc))}")
+            return 1
+        _render_scenario_table(console, suite, selected)
+        console.print(
+            f"[green]PASS:[/green] suite '{suite.suite_name}' (v{suite.suite_version}) "
+            f"validated offline ({len(selected)} scenario(s); no .env required)."
+        )
+        return 0
+
     try:
         config = load_config(env_file=args.env_file)
         if args.model is not None:
@@ -443,14 +474,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         console.print(f"[red]Configuration error:[/red] {redact_sensitive_text(str(exc))}")
         return 1
 
-    if args.validate_suite:
-        _render_scenario_table(console, suite, selected)
-        console.print(
-            f"[green]PASS:[/green] config valid ({config.salesforce_org_alias}, "
-            f"model={config.gemini_model}) and {len(selected)} scenario(s) validated offline."
-        )
-        return 0
-
+    active_secrets = config.secret_values()
     try:
         with CalibrationHarness(
             config,
@@ -458,20 +482,23 @@ def main(argv: Sequence[str] | None = None) -> int:
             enable_judge=bool(args.judge),
             judge_model=validated_judge_model,
         ) as harness:
-            report = harness.run_suite(
-                suite,
-                scenario_ids=args.scenario_ids,
-                dimensions=args.dimensions,
-            )
+            try:
+                report = harness.run_suite(
+                    suite,
+                    scenario_ids=args.scenario_ids,
+                    dimensions=args.dimensions,
+                )
+            finally:
+                active_secrets = harness.active_secrets()
     except Exception as exc:
-        safe_err = redact_sensitive_text(str(exc), secrets=config.secret_values())
+        safe_err = redact_sensitive_text(str(exc), secrets=active_secrets)
         console.print(f"[red]Harness run failed:[/red] {safe_err}")
         return 1
 
     _render_report_summary(console, report)
     written = _write_report_outputs(
         report,
-        secrets=config.secret_values(),
+        secrets=active_secrets,
         output_dir=args.output_dir,
         output_json=args.output_json,
         output_md=args.output_md,

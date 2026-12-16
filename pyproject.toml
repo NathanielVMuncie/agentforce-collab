@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "afc-bridge"
+version = "0.2.0"
+description = "Cooperative multi-agent bridge and deterministic calibration harness connecting Google Gemini to the live Salesforce Atlas reasoning engine."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+authors = [
+    { name = "Nathaniel V. Muncie" },
+]
+dependencies = [
+    "google-genai>=3.5.0,<5.0.0",
+    "pydantic>=2.0.0,<3.0.0",
+    "requests>=2.31.0,<3.0.0",
+    "python-dotenv>=1.0.0,<2.0.0",
+    "rich>=13.0.0,<15.0.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["afc_bridge*"]
+
+[tool.setuptools.package-data]
+"afc_bridge" = ["data/*.json"]

@@ -22,9 +22,9 @@ def _make_config() -> AFCConfig:
         env_file=None,
         environ={
             "GEMINI_API_KEY": "fake-gemini-key-bridge-tests-1234",
-            "SALESFORCE_ORG_ALIAS": "agentforce-collab",
-            "SF_INSTANCE_URL": "https://orgfarm-114b1a0f09-dev-ed.develop.my.salesforce.com",
-            "SF_AGENT_ID": "0XxgK000002i83xSAA",
+            "SALESFORCE_ORG_ALIAS": "demo-calibration-org",
+            "SF_INSTANCE_URL": "https://example-dev-ed.develop.my.salesforce.com",
+            "SF_AGENT_ID": "0Xx000000000001AAA",
             "SF_CLIENT_ID": "fake-client-id-bridge-tests-5678",
             "SF_CLIENT_SECRET": "fake-client-secret-bridge-tests-9012",
         },
@@ -99,9 +99,10 @@ class TestCalibrationBridge(unittest.TestCase):
         self.assertEqual(transcript.turns[1].gemini_turn.previous_interaction_id, "int-t1")
         http.delete.assert_called_once()
 
-        serialized = transcript.to_redacted_json(secrets=cfg.secret_values())
+        self.assertIn(FAKE_JWT, bridge.active_secrets())
+        serialized = transcript.to_redacted_json(secrets=bridge.active_secrets())
         parsed = json.loads(serialized)
-        self.assertEqual(parsed["org_alias"], "agentforce-collab")
+        self.assertEqual(parsed["org_alias"], "demo-calibration-org")
         self.assertEqual(len(parsed["turns"]), 2)
         self.assertNotIn(FAKE_JWT, serialized)
         for secret in cfg.secret_values():

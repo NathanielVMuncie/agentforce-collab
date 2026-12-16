@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 
 from pydantic import ValidationError
@@ -76,7 +76,12 @@ def _render_config_summary(config: AFCConfig, console: Console) -> None:
     console.print("[bold green]PASS[/bold green]: configuration valid (zero secrets printed).")
 
 
-def _render_transcript(transcript: CalibrationTranscript, console: Console) -> None:
+def _render_transcript(
+    transcript: CalibrationTranscript,
+    console: Console,
+    *,
+    secrets: Iterable[str] = (),
+) -> None:
     meta = Table(title=f"AFC Run Summary ({transcript.run_id})")
     meta.add_column("Field", style="bold")
     meta.add_column("Value")
@@ -106,7 +111,8 @@ def _render_transcript(transcript: CalibrationTranscript, console: Console) -> N
 
     for turn in transcript.turns:
         interaction_id = turn.gemini_turn.interaction_id if turn.gemini_turn else "-"
-        excerpt = turn.atlas_reply.text.replace("\n", " ")[:120]
+        safe_reply = redact_sensitive_text(turn.atlas_reply.text, secrets=secrets)
+        excerpt = safe_reply.replace("\n", " ")[:120]
         turns_table.add_row(
             str(turn.turn_number),
             str(turn.sequence_id),
@@ -134,39 +140,43 @@ def main(
         return 1
 
     config: AFCConfig | None = None
+    active_secrets: tuple[str, ...] = ()
     try:
         config = load_config(env_file=args.env_file)
         if args.model is not None:
             config = config.with_model(args.model)
+        active_secrets = config.secret_values()
 
         if args.mode == "check-config":
             _render_config_summary(config, out)
             return 0
 
         with CalibrationBridge(config) as bridge:
-            if args.mode == "smoke":
-                smoke_prompt = args.prompt or DEFAULT_SMOKE_PROMPT
-                transcript = bridge.run_smoke(prompt=smoke_prompt)
-            else:
-                dialogue_prompt = args.prompt or DEFAULT_CALIBRATION_PROMPT
-                transcript = bridge.run_dialogue(
-                    turns=args.turns,
-                    initial_prompt=dialogue_prompt,
-                )
+            try:
+                if args.mode == "smoke":
+                    smoke_prompt = args.prompt or DEFAULT_SMOKE_PROMPT
+                    transcript = bridge.run_smoke(prompt=smoke_prompt)
+                else:
+                    dialogue_prompt = args.prompt or DEFAULT_CALIBRATION_PROMPT
+                    transcript = bridge.run_dialogue(
+                        turns=args.turns,
+                        initial_prompt=dialogue_prompt,
+                    )
+            finally:
+                active_secrets = bridge.active_secrets()
 
-        _render_transcript(transcript, out)
+        _render_transcript(transcript, out, secrets=active_secrets)
 
         if args.output is not None:
             args.output.parent.mkdir(parents=True, exist_ok=True)
             args.output.write_text(
-                transcript.to_redacted_json(secrets=config.secret_values()),
+                transcript.to_redacted_json(secrets=active_secrets),
                 encoding="utf-8",
             )
             out.print(f"Redacted transcript written to: {args.output}")
         return 0
     except (ValidationError, ValueError, AtlasClientError, GeminiClientError) as exc:
-        secrets = config.secret_values() if config is not None else ()
-        safe_error = redact_sensitive_text(str(exc), secrets=secrets)
+        safe_error = redact_sensitive_text(str(exc), secrets=active_secrets)
         out.print(f"[bold red]FAIL[/bold red]: {safe_error}")
         return 1
 

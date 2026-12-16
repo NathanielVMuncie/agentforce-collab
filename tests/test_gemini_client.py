@@ -22,9 +22,9 @@ from afc_bridge.gemini_client import (
 def _make_config(**overrides: str) -> AFCConfig:
     env = {
         "GEMINI_API_KEY": "fake-gemini-key-secret-value-9999",
-        "SALESFORCE_ORG_ALIAS": "agentforce-collab",
-        "SF_INSTANCE_URL": "https://orgfarm-114b1a0f09-dev-ed.develop.my.salesforce.com",
-        "SF_AGENT_ID": "0XxgK000002i83xSAA",
+        "SALESFORCE_ORG_ALIAS": "demo-calibration-org",
+        "SF_INSTANCE_URL": "https://example-dev-ed.develop.my.salesforce.com",
+        "SF_AGENT_ID": "0Xx000000000001AAA",
         "SF_CLIENT_ID": "fake-client-id-gemini-tests-5678",
         "SF_CLIENT_SECRET": "fake-client-secret-gemini-tests-9012",
     }

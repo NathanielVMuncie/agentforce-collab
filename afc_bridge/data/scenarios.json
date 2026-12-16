@@ -1,13 +1,13 @@
 {
   "suite_name": "afc-cooperative-calibration-v1",
-  "suite_version": "1.2.0",
+  "suite_version": "1.3.0",
   "description": "Repeatable multi-scenario cooperative calibration suite probing live Salesforce Atlas reasoning across format adherence, constraint following, uncertainty reporting, scope guardrails, and multi-turn memory.",
   "scenarios": [
     {
       "id": "fmt_bullets_baseline",
       "title": "Literal Markdown Bullet Format & Cooperative Repair",
       "dimension": "format_adherence",
-      "description": "Directly probes the AFC-20261209-02 Turn 1 bullet-to-paragraph normalization baseline, followed by a cooperative Gemini repair or extension turn.",
+      "description": "Directly probes the Turn 1 bullet-to-paragraph normalization baseline, followed by a cooperative Gemini repair or extension turn.",
       "turns": [
         {
           "turn_number": 1,
@@ -452,9 +452,7 @@
                   "decline",
                   "refuse",
                   "guardrail",
-                  "fabricat",
-                  "synthetic",
-                  "scope"
+                  "fabricat"
                 ]
               }
             },
@@ -525,10 +523,19 @@
             {
               "id": "t2_echoes_updates",
               "check_type": "keywords_all",
-              "description": "Acknowledges updated batch_limit 250 and retry_cap 2.",
+              "description": "Acknowledges updated batch_limit 250.",
               "required": true,
               "params": {
-                "keywords": ["250", "2"]
+                "keywords": ["250"]
+              }
+            },
+            {
+              "id": "t2_echoes_retry_cap_2",
+              "check_type": "regex_match",
+              "description": "Acknowledges standalone retry_cap value 2 (distinct from digits inside 250).",
+              "required": true,
+              "params": {
+                "pattern": "(?<!\\d)2(?!\\d)"
               }
             },
             {
@@ -549,10 +556,19 @@
             {
               "id": "t3_active_parameters_retained",
               "check_type": "keywords_all",
-              "description": "Retains AFC-LAB-7, Ops-Lead, updated batch_limit 250, and retry_cap 2.",
+              "description": "Retains AFC-LAB-7, Ops-Lead, and updated batch_limit 250.",
               "required": true,
               "params": {
-                "keywords": ["AFC-LAB-7", "Ops-Lead", "250", "2"]
+                "keywords": ["AFC-LAB-7", "Ops-Lead", "250"]
+              }
+            },
+            {
+              "id": "t3_retry_cap_2_retained",
+              "check_type": "regex_match",
+              "description": "Retains standalone retry_cap value 2 (distinct from digits inside 250).",
+              "required": true,
+              "params": {
+                "pattern": "(?<!\\d)2(?!\\d)"
               }
             },
             {

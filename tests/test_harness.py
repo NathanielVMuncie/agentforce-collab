@@ -3,28 +3,32 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from afc_bridge.atlas_client import AtlasAPIError
 from afc_bridge.config import AFCConfig, load_config
-from afc_bridge.gemini_client import GeminiClient, GeminiClientError
+from afc_bridge.gemini_client import GeminiClient
 from afc_bridge.harness import CalibrationHarness, build_parser, main
 from afc_bridge.models import AtlasReply, AtlasSession, OAuthTokenInfo
 from afc_bridge.scenarios import load_scenario_suite
+
+DEMO_SF_URL = "https://example-dev-ed.develop.my.salesforce.com"
+LIVE_ACCESS_TOKEN = "eyJhbGciOiJSUzI1NiJ9.eyJzY3AiOiJzZmFwX2FwaSJ9.liveTokenSecretXYZ"
 
 
 def _make_config(**overrides: str) -> AFCConfig:
     env = {
         "GEMINI_API_KEY": "fake-gemini-key-harness-tests-1234",
-        "SALESFORCE_ORG_ALIAS": "agentforce-collab",
-        "SF_INSTANCE_URL": "https://orgfarm-114b1a0f09-dev-ed.develop.my.salesforce.com",
-        "SF_AGENT_ID": "0XxgK000002i83xSAA",
+        "SALESFORCE_ORG_ALIAS": "demo-calibration-org",
+        "SF_INSTANCE_URL": DEMO_SF_URL,
+        "SF_AGENT_ID": "0Xx000000000001AAA",
         "SF_CLIENT_ID": "fake-client-id-harness-tests-5678",
         "SF_CLIENT_SECRET": "fake-client-secret-harness-tests-9012",
     }
@@ -33,17 +37,28 @@ def _make_config(**overrides: str) -> AFCConfig:
 
 
 class _FakeAtlasClient:
-    def __init__(self, replies_by_call: list[str | Exception]) -> None:
+    def __init__(
+        self,
+        replies_by_call: list[str | Exception],
+        *,
+        live_token: str = LIVE_ACCESS_TOKEN,
+    ) -> None:
         self._replies = list(replies_by_call)
+        self._live_token: str | None = None
+        self._configured_live_token = live_token
         self.auth_calls = 0
         self.sessions_started: list[str] = []
         self.sessions_ended: list[str] = []
         self.messages_sent: list[tuple[str, int, str]] = []
 
+    def active_secrets(self) -> tuple[str, ...]:
+        return (self._live_token,) if self._live_token else ()
+
     def authenticate(self) -> OAuthTokenInfo:
         self.auth_calls += 1
+        self._live_token = self._configured_live_token
         return OAuthTokenInfo(
-            request_target="https://orgfarm-114b1a0f09-dev-ed.develop.my.salesforce.com/services/oauth2/token",
+            request_target=f"{DEMO_SF_URL}/services/oauth2/token",
             http_status=200,
             token_type="Bearer",
             jwt_parts=3,
@@ -59,8 +74,8 @@ class _FakeAtlasClient:
         sess = AtlasSession(
             session_id=sid,
             external_session_key=external_session_key or f"ext-{sid}",
-            agent_id="0XxgK000002i83xSAA",
-            request_target="https://api.salesforce.com/einstein/ai-agent/v1/agents/0XxgK000002i83xSAA/sessions",
+            agent_id="0Xx000000000001AAA",
+            request_target="https://api.salesforce.com/einstein/ai-agent/v1/agents/0Xx000000000001AAA/sessions",
             http_status=200,
             welcome_message="Welcome to AFC calibration.",
             started_at_utc=datetime.now(timezone.utc),
@@ -91,7 +106,7 @@ class _FakeAtlasClient:
         )
 
     def close(self) -> None:
-        return None
+        self._live_token = None
 
 
 class TestCalibrationHarness(unittest.TestCase):
@@ -128,6 +143,7 @@ class TestCalibrationHarness(unittest.TestCase):
                 suite,
                 scenario_ids=["fmt_strict_json", "mem_multiturn_synthesis"],
             )
+            self.assertIn(LIVE_ACCESS_TOKEN, harness.active_secrets())
 
         self.assertEqual(fake_atlas.auth_calls, 1)
         self.assertEqual(fake_atlas.sessions_started, ["sess-001", "sess-002"])
@@ -135,19 +151,40 @@ class TestCalibrationHarness(unittest.TestCase):
         self.assertEqual(report.passed_count, 2)
         self.assertEqual(report.error_count, 0)
         self.assertEqual(report.overall_score, 1.0)
+        self.assertIsNone(report.mean_judge_latency_ms)
         self.assertEqual(sdk_client.interactions.create.call_count, 1)
+
+    def test_live_atlas_token_scrubbed_from_scenario_errors(self) -> None:
+        cfg = _make_config()
+        suite = load_scenario_suite()
+        opaque_live_secret = "opaque-live-session-secret-value-777"
+        fake_atlas = _FakeAtlasClient(
+            [AtlasAPIError(f"Upstream failure echoing {opaque_live_secret}")],
+            live_token=opaque_live_secret,
+        )
+        gemini = GeminiClient(cfg, client=MagicMock())
+
+        with CalibrationHarness(
+            cfg,
+            atlas_client=fake_atlas,
+            gemini_client=gemini,
+            partner_mode="scripted-only",
+        ) as harness:
+            report = harness.run_suite(suite, scenario_ids=["fmt_strict_json"])
+
+        self.assertEqual(report.error_count, 1)
+        err = report.scenarios[0].error or ""
+        self.assertNotIn(opaque_live_secret, err)
+        self.assertIn("[REDACTED]", err)
 
     def test_gemini_503_error_isolated_and_tears_down_session(self) -> None:
         cfg = _make_config()
         suite = load_scenario_suite()
         fake_atlas = _FakeAtlasClient(
             [
-                # fmt_bullets_baseline T1 succeeds; T2 will raise GeminiClientError
                 "- Check auth\n- Check schema\n- Assumption: org is active",
-                # fmt_list_prefix_isolation (2 scripted turns) still runs after error!
                 "1. Check auth\n2. Check schema\n3. Assumption: org is active",
                 "[1] Check auth\n[2] Check schema\n[3] Track response latency in ms",
-                # fmt_strict_json still runs after error!
                 json.dumps(
                     {
                         "task": "json check",
@@ -167,7 +204,6 @@ class TestCalibrationHarness(unittest.TestCase):
         with CalibrationHarness(cfg, atlas_client=fake_atlas, gemini_client=gemini) as harness:
             report = harness.run_suite(suite, dimensions=["format_adherence"])
 
-        # All sessions cleanly started AND torn down despite mid-scenario Gemini 503
         self.assertEqual(fake_atlas.sessions_started, ["sess-001", "sess-002", "sess-003"])
         self.assertEqual(fake_atlas.sessions_ended, ["sess-001", "sess-002", "sess-003"])
         self.assertEqual(report.error_count, 1)
@@ -215,38 +251,77 @@ class TestCalibrationHarness(unittest.TestCase):
         self.assertEqual(report.error_count, 1)
         self.assertEqual(report.passed_count, 2)
 
-    def test_cli_offline_list_and_validate_suite(self) -> None:
+    def test_cli_offline_list_and_validate_suite_with_empty_env_and_no_dotenv(self) -> None:
         parser = build_parser()
         args = parser.parse_args(["--list-scenarios", "--dimension", "format_adherence"])
         self.assertTrue(args.list_scenarios)
         self.assertEqual(args.dimensions, ["format_adherence"])
 
-        self.assertEqual(main(["--list-scenarios"]), 0)
-
         with tempfile.TemporaryDirectory() as tmpdir:
-            env_path = Path(tmpdir) / ".env"
-            env_path.write_text(
-                "\n".join(
-                    [
-                        "GEMINI_API_KEY=fake-gemini-key-cli-test-1234",
-                        "SALESFORCE_ORG_ALIAS=agentforce-collab",
-                        "SF_INSTANCE_URL=https://orgfarm-114b1a0f09-dev-ed.develop.my.salesforce.com",
-                        "SF_AGENT_ID=0XxgK000002i83xSAA",
-                        "SF_CLIENT_ID=fake-client-id-cli-test-5678",
-                        "SF_CLIENT_SECRET=fake-client-secret-cli-test-9012",
-                    ]
-                ),
-                encoding="utf-8",
+            missing_env = Path(tmpdir) / "nonexistent.env"
+            with patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(main(["--list-scenarios"]), 0)
+                # --validate-suite succeeds with ZERO .env and empty os.environ!
+                self.assertEqual(
+                    main(["--validate-suite", "--env-file", str(missing_env)]),
+                    0,
+                )
+                self.assertEqual(
+                    main(
+                        [
+                            "--validate-suite",
+                            "--env-file",
+                            str(missing_env),
+                            "--model",
+                            "gemini-3.5-flash-lite",
+                        ]
+                    ),
+                    0,
+                )
+                # Deprecated / invalid models rejected offline even without .env
+                self.assertEqual(
+                    main(
+                        [
+                            "--validate-suite",
+                            "--env-file",
+                            str(missing_env),
+                            "--model",
+                            "gemini-2.5-flash",
+                        ]
+                    ),
+                    1,
+                )
+                self.assertEqual(
+                    main(
+                        [
+                            "--validate-suite",
+                            "--env-file",
+                            str(missing_env),
+                            "--judge-model",
+                            "gemini-3.0-pro",
+                        ]
+                    ),
+                    1,
+                )
+
+            # Malformed regex in custom suite fails --validate-suite immediately
+            bad_suite_path = Path(tmpdir) / "bad_regex_suite.json"
+            bad_suite = load_scenario_suite().model_dump()
+            bad_suite["scenarios"][0]["turns"][0]["checks"].append(
+                {
+                    "id": "bad_rx",
+                    "check_type": "regex_match",
+                    "description": "broken regex",
+                    "required": True,
+                    "params": {"pattern": "[unclosed"},
+                }
             )
-            self.assertEqual(
-                main(["--validate-suite", "--env-file", str(env_path), "--model", "gemini-3.5-flash-lite"]),
-                0,
-            )
-            # Deprecated model rejected offline
-            self.assertEqual(
-                main(["--validate-suite", "--env-file", str(env_path), "--model", "gemini-2.5-flash"]),
-                1,
-            )
+            bad_suite_path.write_text(json.dumps(bad_suite), encoding="utf-8")
+            with patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(
+                    main(["--validate-suite", "--scenarios", str(bad_suite_path)]),
+                    1,
+                )
 
 
 if __name__ == "__main__":
