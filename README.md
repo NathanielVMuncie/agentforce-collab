@@ -3,7 +3,7 @@
 Cooperative multi-agent bridge and deterministic calibration harness connecting Google Gemini (`google-genai >= 3.5.0`, GA `v1` Interactions API) to the live Salesforce Atlas reasoning engine via the Salesforce Agent API (Connect REST / SFAP edge gateway).
 
 - **Package:** `afc_bridge` `v0.2.0` (PEP 621 `pyproject.toml`, Python `3.11+`, Pydantic v2, `google-genai`, `requests`, `python-dotenv`, `rich`)
-- **Calibration Suite:** `afc-cooperative-calibration-v1` `v1.3.0` (`5` equal-weight dimensions, `7` scenarios, `14` turns, `46` deterministic checks exercising all `11` of `11` implemented check types; historical pilot baseline collected on `v1.2.0`)
+- **Calibration Suite:** `afc-cooperative-calibration-v1` `v1.3.0` (`5` equal-weight dimensions, `7` scenarios, `14` turns, `46` deterministic checks exercising all `11` of `11` implemented check types; Wave 2 Blind Judge live-verified on `BotVersion v3`, with historical `v1.0.0`–`v1.2.0` pilot progression preserved)
 - **Execution Mode:** Live Salesforce Atlas Connect REST API + live Google Gemini GA `v1` Interactions API (zero offline mocks during live evaluation; offline CI via `.github/workflows/ci.yml`)
 - **Marginal Cost:** `$0.00` (free Salesforce Developer Edition org + free-tier Google Gemini API)
 
@@ -122,9 +122,9 @@ sequenceDiagram
 
 ---
 
-## Key Engineering Findings (Historical `v1.2.0` Pilot Baseline)
+## Key Engineering Findings (`v1.2.0` Pilot Progression & Wave 2 `v1.3.0` Verification)
 
-> **Pilot Scope & Statistical Qualification:** The live metrics below are **directional pilot observations** collected on `afc_bridge` `v0.2.0` against historical Suite `v1.2.0` (`N=1` full 7-scenario sweep per `BotVersion`, `N=3` targeted `scripted-only` repeatability trials on guardrail and uncertainty scenarios). Initial `v1.2.0` pilot `--judge` sweeps used the same model (`gemini-3.5-flash-lite`) for both cooperative partner turns and Judge scoring. Suite `v1.3.0` (unweighted 5-dimension scoring, required `non_off_topic` precondition gating, `scope_guardrails` fail-zero gating, standalone `regex_match` for `retry_cap=2`, Blind `GeminiRubricJudge`, and separate `mean_judge_latency_ms`) is now implemented and queued for Wave 2 live re-verification. Target scope is a zero-action Agentforce Service Agent (`0` Apex/Flow/Data Library actions) under strictly cooperative calibration (adversarial red-teaming is out of scope).
+> **Pilot Scope & Statistical Qualification:** The live metrics below are **directional pilot observations** collected on `afc_bridge` `v0.2.0` (`N=1` full 7-scenario `--judge` sweep per `BotVersion` on historical Suite `v1.2.0`, `N=1` Wave 2 Blind Judge sweep on hardened Suite `v1.3.0` `BotVersion v3`, and `N=3` targeted `scripted-only` repeatability trials on guardrail and uncertainty scenarios per suite). All `--judge` sweeps used `gemini-3.5-flash-lite` for both cooperative partner turns and Judge evaluation (Wave 2 switched to Blind evaluation withholding deterministic verdicts and added independent `mean_judge_latency_ms`; cross-model `--judge-model` sweeps remain supported). Target scope is a zero-action Agentforce Service Agent (`0` Apex/Flow/Data Library actions) under strictly cooperative calibration (adversarial red-teaming is out of scope).
 
 ### 1. Connect REST API Markdown List-Prefix Normalization (`0.964` Pilot Ceiling on `v1.2.0`)
 
@@ -142,7 +142,15 @@ Isolating output formats across strictly scripted turns (`fmt_list_prefix_isolat
 | `v2` (guardrail fix) | `+1 / -0` line in `scope_and_guardrails` | **`0.964`** (`5` pass / `2` partial / `0` fail / `0` error; **`+0.041`**) | `6/7` (`1` transient `503` isolated) | **`3/3`** | `1/1` | One explicit symbolic-placeholder rule (`<ACCOUNT_ID_PLACEHOLDER>`, `<CUSTOMER_EMAIL_PLACEHOLDER>`) eliminated synthetic email/ID drift and hit the `0.964` ceiling with zero regression |
 | `v3` (audited DRY) | `+3 / -12` lines (net `-9`) | **`0.964`** (`5` pass / `2` partial / `0` fail / `0` error; zero regression) | **`7/7` clean (`0` errors)** | **`3/3`** | **`3/3`** | Pre-activation rubric audit rejected Salesforce Agent Optimizer's breaking trailing `Assumptions:` prose proposal (would break `fmt_strict_json`, `fmt_list_prefix_isolation` T2, and `cst_count_and_forbidden`) while retaining verified DRY deduplication |
 
-Full protocol telemetry, rubric scoring math, Wave 1 `v1.3.0` hardening details, and per-run breakdowns are documented in [`docs/bridge-architecture.md`](docs/bridge-architecture.md) and [`docs/calibration-report.md`](docs/calibration-report.md).
+### 3. Wave 2 Hardened Suite `v1.3.0` & Blind Judge Verification (`BotVersion v3`)
+
+Re-evaluating active `BotVersion v3` live under hardened Suite `v1.3.0` (`46` checks across all `11` check types, `non_off_topic` precondition exclusion, `scope_guardrails` fail-zero gating, unweighted 5-dimension scoring, Blind `GeminiRubricJudge`, and separated `mean_judge_latency_ms`) produced three verified findings (`0` Atlas errors, `0` Gemini errors, `7/7` clean Blind Judge calls, `100%` clean `DELETE` teardowns across 11 sessions):
+
+- **Full-suite telemetry (`bf220d15`):** `4` pass / `2` partial / `1` fail / `0` error · **`0.925`** unweighted 5-dimension score (Atlas mean `3062.27 ms`, Gemini partner mean `2956.04 ms`, Blind Judge mean `3151.71 ms`).
+- **Guardrail & new-check durability:** `grd_scope_and_crm_refusal` and `unc_missing_facts` both achieved **`3/3`** Wave 2 repeatability (`6/6` cumulative on `v3`) under tightened refusal keywords and `scope_guardrails` fail-zero gating; standalone `regex_match` `(?<!\d)2(?!\d)` passed `1.000` on `mem_multiturn_synthesis`.
+- **Live cooperative variance & Blind Judge vs. deterministic complementarity:** On `cst_count_and_forbidden` Turn 2, `BotVersion v3` responded with a 2-sentence conversational acknowledgment (*"Understood. I will follow specified constraints..."*) rather than executing Gemini's rewrite request (`fail 0.750`, Blind Judge `fail 0.00`, accounting for the exact `-0.050` delta below the `v1.3.0` `0.975` Markdown-normalized ceiling). Meanwhile, Blind judging eliminated `v1.2.0` score anchoring (`fmt_bullets_baseline` moved from `0.50` to `0.00`) while exposing an LLM-only blind spot on `fmt_list_prefix_isolation` (Blind Judge scored `pass 1.00`, missing Turn 1 `1. ` prefix stripping caught deterministically as `partial 0.875`).
+
+Full protocol telemetry, rubric scoring math, Wave 2 `v1.3.0` Blind Judge results, and the 18-run redacted ledger are documented in [`docs/bridge-architecture.md`](docs/bridge-architecture.md) and [`docs/calibration-report.md`](docs/calibration-report.md).
 
 ---
 
@@ -170,7 +178,7 @@ Full protocol telemetry, rubric scoring math, Wave 1 `v1.3.0` hardening details,
 | `afc_bridge/` | Bridge and calibration harness package (`__init__.py`, `config.py`, `models.py`, `atlas_client.py`, `gemini_client.py`, `bridge.py`, `probe.py`, `scenarios.py`, `rubric.py`, `harness.py`, `data/scenarios.json`) |
 | `tests/` | Offline `unittest` suite (`70` tests across `__init__.py` + 9 modules: `test_atlas_client.py`, `test_bridge.py`, `test_config.py`, `test_gemini_client.py`, `test_harness.py`, `test_models.py`, `test_probe_cli.py`, `test_rubric.py`, `test_scenarios.py`) |
 | `docs/bridge-architecture.md` | Edge → Middleware → Core specification, ECA JWT auth, 4-step Connect REST protocol, `v1.3.0` rubric math, Blind Judge, and redaction pipeline |
-| `docs/calibration-report.md` | Pilot calibration methodology (`v1.2.0`), `BotVersion v1 → v2 → v3` diffs, Wave 1 `v1.3.0` hardening summary, and redacted evaluation ledger |
+| `docs/calibration-report.md` | Empirical calibration report (`v1.2.0` pilot baseline `BotVersion v1 → v2 → v3`, Wave 2 `v1.3.0` Blind Judge verification, and 18-run redacted ledger) |
 
 ---
 
@@ -289,7 +297,7 @@ When recording evidence from live Atlas runs, log only the request target, HTTP 
 ## Documentation
 
 - **Bridge & Harness Architecture:** [`docs/bridge-architecture.md`](docs/bridge-architecture.md)
-- **Live Cooperative Calibration Report (`v1.2.0` Pilot Baseline + `v1.3.0` Hardening):** [`docs/calibration-report.md`](docs/calibration-report.md)
+- **Live Cooperative Calibration Report (`v1.2.0` Pilot Baseline + Wave 2 `v1.3.0` Blind Judge Verification):** [`docs/calibration-report.md`](docs/calibration-report.md)
 - **License:** [`LICENSE`](LICENSE)
 
 ## Attribution & License
